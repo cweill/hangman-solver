@@ -91,7 +91,7 @@ label_value(y0 - 80, "next guess:", "s", ACC, 22)
 ax.text(
     80,
     90,
-    "76M-parameter nanochat transformer  ·  simulated game states  ·  trained on a Modal H100",
+    "76M-parameter nanochat transformer  ·  simulated game states  ·  GRPO  ·  trained on Modal",
     color=MUTED,
     fontsize=16,
     va="center",

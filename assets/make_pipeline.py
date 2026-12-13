@@ -9,6 +9,7 @@ STEPS = [
     ("Trexquant words", "227,300 words"),
     ("Simulated games", "on the GPU"),
     ("Training", "76M-param nanochat,\n28k steps"),
+    ("GRPO", "self-play on win/loss,\n2,000 steps"),
     ("Checkpoint", "best on validation\nwords"),
 ]
 

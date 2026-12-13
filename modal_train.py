@@ -80,6 +80,8 @@ def train(
     grpo_words: int = 512,  # distinct words per step
     grpo_group: int = 8,  # sampled games per word (the GRPO group)
     grpo_states: int = 16384,  # decision states per update (packed like a batch)
+    grpo_accum: int = 1,  # split each update's states into this many chunks, one
+    # forward/backward each (same update, less memory: needed for big models)
     grpo_beta: float = 0.02,  # weight of exact KL(policy || initial policy)
     grpo_temp: float = 1.0,  # policy temperature over the "mean" letter scores
     grpo_eval_reps: int = 4,  # sampled games per validation word
@@ -118,7 +120,9 @@ def train(
     cfg = dict(locals())  # hyperparameters only; must precede imports
     assert backbone in ("gpt", "nanochat"), backbone
     if grpo:
-        batch_size = grpo_states  # the packing grid is sized for one update's states
+        assert grpo_states % grpo_accum == 0, (grpo_states, grpo_accum)
+        # the packing grid is sized for one chunk of an update's states
+        batch_size = grpo_states // grpo_accum
         # states are drawn in proportion to game length, which favours longer words
         # than the uniform mean the grid is sized for: give the grid more spare rows
         pack_slack = max(pack_slack, 0.12)
@@ -1269,43 +1273,53 @@ def train(
                 wandb.log(stats, step=step + 1)
                 continue
 
-            # 2) sample decision states uniformly from games with signal
-            gid = torch.nonzero(nz).squeeze(1)
-            pick = torch.multinomial(nt[gid].float(), batch_size, replacement=True)
-            g = gid[pick]
-            t = (torch.rand(batch_size, device=dev) * nt[g]).long()
-            g_np = g.cpu().numpy()
-            idx, row, off = sample_layout(games_np[g_np])
-            w, pres = tr_x[idx], tr_pres[idx]
-            guessed = rank[g] < t[:, None]
-            action = (rank[g] == t[:, None]).float().argmax(1)
-            X, POS, SEG, wrong, Wt, guessed, set_target, keep = make_inputs(
-                w, pres, guessed, row, off, R, P
-            )
-
-            # 3) policy gradient with group-normalized advantages + exact KL to the start
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits, _ = cmodel(X, POS, SEG, wrong)
-                with torch.no_grad():
-                    ref_logits, _ = ref(X, POS, SEG, wrong)
-            logp = policy_logp(logits, X, SEG, guessed, batch_size, grpo_temp)
-            ref_logp = policy_logp(ref_logits, X, SEG, guessed, batch_size, grpo_temp)
-            lp_a = logp.gather(1, action[:, None]).squeeze(1)
-            k = keep.float()
-            pg = -(adv[g] * lp_a * k).sum() / k.sum()
-            # Guessed letters have logp = -inf. Zero them before subtracting: masking
-            # after the fact (torch.where) still backpropagates NaN from -inf - -inf.
-            pexp = logp.exp()  # exactly 0 for guessed letters
-            lq = logp.masked_fill(guessed, 0.0)
-            lr_ = ref_logp.masked_fill(guessed, 0.0)
-            kl = ((pexp * (lq - lr_)).sum(1) * k).sum() / k.sum()
-            ent = -((pexp * lq).sum(1) * k).sum() / k.sum()
-            loss = pg + grpo_beta * kl - grpo_ent * ent
+            # 2)-3) repeated over grpo_accum independent chunks of states, gradients
+            # summed (each chunk's loss divided by grpo_accum): the same update as
+            # one batch of grpo_states, since states are drawn i.i.d. with replacement
             opt.zero_grad(set_to_none=True)
-            if not torch.isfinite(loss):
+            skip = False
+            for _chunk in range(grpo_accum):
+                # 2) sample decision states uniformly from games with signal
+                gid = torch.nonzero(nz).squeeze(1)
+                pick = torch.multinomial(nt[gid].float(), batch_size, replacement=True)
+                g = gid[pick]
+                t = (torch.rand(batch_size, device=dev) * nt[g]).long()
+                g_np = g.cpu().numpy()
+                idx, row, off = sample_layout(games_np[g_np])
+                w, pres = tr_x[idx], tr_pres[idx]
+                guessed = rank[g] < t[:, None]
+                action = (rank[g] == t[:, None]).float().argmax(1)
+                X, POS, SEG, wrong, Wt, guessed, set_target, keep = make_inputs(
+                    w, pres, guessed, row, off, R, P
+                )
+
+                # 3) policy gradient with group-normalized advantages + exact KL to the start
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits, _ = cmodel(X, POS, SEG, wrong)
+                    with torch.no_grad():
+                        ref_logits, _ = ref(X, POS, SEG, wrong)
+                logp = policy_logp(logits, X, SEG, guessed, batch_size, grpo_temp)
+                ref_logp = policy_logp(
+                    ref_logits, X, SEG, guessed, batch_size, grpo_temp
+                )
+                lp_a = logp.gather(1, action[:, None]).squeeze(1)
+                k = keep.float()
+                pg = -(adv[g] * lp_a * k).sum() / k.sum()
+                # Guessed letters have logp = -inf. Zero them before subtracting: masking
+                # after the fact (torch.where) still backpropagates NaN from -inf - -inf.
+                pexp = logp.exp()  # exactly 0 for guessed letters
+                lq = logp.masked_fill(guessed, 0.0)
+                lr_ = ref_logp.masked_fill(guessed, 0.0)
+                kl = ((pexp * (lq - lr_)).sum(1) * k).sum() / k.sum()
+                ent = -((pexp * lq).sum(1) * k).sum() / k.sum()
+                loss = pg + grpo_beta * kl - grpo_ent * ent
+                if not torch.isfinite(loss):
+                    skip = True
+                    break
+                (loss / grpo_accum).backward()
+            if skip:
                 print(f"step {step}: non-finite loss, update skipped", flush=True)
                 continue
-            loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             if bench_steps:
@@ -1694,6 +1708,9 @@ def main(
     grpo_pack_rollout: bool = False,
     grpo_cudagraph_compile: bool = False,
     grpo_bench: int = 0,
+    grpo_accum: int = 1,
+    grpo_words: int = 512,
+    grpo_states: int = 16384,
     backbone: str = "gpt",
     seed: int = 0,
     lr_scale: float = -1.0,
@@ -1723,6 +1740,9 @@ def main(
         grpo_pack_rollout=grpo_pack_rollout,
         grpo_cudagraph_compile=grpo_cudagraph_compile,
         grpo_bench=grpo_bench,
+        grpo_accum=grpo_accum,
+        grpo_words=grpo_words,
+        grpo_states=grpo_states,
         backbone=backbone,
         seed=seed,
         lr_scale=lr_scale,

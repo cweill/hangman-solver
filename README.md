@@ -1,8 +1,8 @@
 # Hangman Solver
 
-**Hangman Solver** is a transformer that wins **80.0% of Hangman games on 10,000 unseen English words**, with the standard 6 wrong guesses allowed. It trains on the official Trexquant Hangman challenge word list (227,300 words) and is tested on English words that are not in that list.
+**Hangman Solver** is a transformer that wins **80.1% of Hangman games on 10,000 unseen English words**, with the standard 6 wrong guesses allowed. It trains on the official Trexquant Hangman challenge word list (227,300 words) and is tested on English words that are not in that list.
 
-It trains a 76M-parameter transformer on game states simulated on the GPU. Training takes about 50 minutes on one [Modal](https://modal.com) H100.
+It trains a 76M-parameter transformer on game states simulated on the GPU, then fine-tunes it with GRPO reinforcement learning. Training takes about 75 minutes on one [Modal](https://modal.com) H100.
 
 ## Results
 
@@ -12,9 +12,10 @@ Win rate with 6 wrong guesses allowed. **Training**: all 227,300 words of the Tr
 |---|---|---|
 | 25M-parameter nanochat transformer, 24k steps (mean of 5 seeds) | 77.63% | 78.78% |
 | + GRPO fine-tuning (mean of 5 seeds) | 78.88% | 79.79% |
-| **76M parameters, dropout 0.25, fixed input mask, 28k steps** | **79.99%** | **80.93%** |
+| 76M parameters, dropout 0.25, fixed input mask, 28k steps | 79.99% | 80.93% |
+| **+ GRPO fine-tuning, 2k steps** | **80.09%** | **80.70%** |
 
-The last model was the best of many training runs compared on dev words (80.69% dev), so its score is slightly optimistic. A second seed of the same recipe scores 80.67% on dev, so the recipe is stable.
+GRPO's gain on the 76M model is small and within noise: +0.10 on test, +0.13 ± 0.09 on dev (80.82% vs 80.69%), and −0.23 on held-out. Both 76M models were the best of several runs compared on dev words, so their scores are slightly optimistic. A second seed of the 76M recipe scores 80.67% on dev, so the recipe is stable.
 
 ## How it works
 
@@ -24,7 +25,7 @@ The model sees a partly revealed word, with `_` for hidden letters, plus the set
 
 ## Training
 
-![How the model is built: Trexquant words (227,300) → simulated games on the GPU → 76M-parameter nanochat transformer, 28k steps → the checkpoint that does best on validation words.](assets/pipeline.svg)
+![How the model is built: Trexquant words (227,300) → simulated games on the GPU → 76M-parameter nanochat transformer, 28k steps → GRPO self-play on win/loss, 2,000 steps → the checkpoint that does best on validation words.](assets/pipeline.svg)
 
 The recipe:
 
@@ -34,6 +35,7 @@ The recipe:
 4. **nanochat backbone:** rotary positions restarting per word, QK-norm, ReLU², RMSNorm, value embeddings, softcapped output, and the Muon optimizer with a warmup/flat/warmdown schedule. Attention is bidirectional within each word.
 5. **Bigger and regularized.** 76M parameters, dropout 0.25, 28k steps. A deeper model and more dropout gave the biggest gains; training twice as long made it worse.
 6. **A fixed input mask at play time.** Instead of switching dropout off when playing, the model multiplies its inputs by one constant 10% dropout mask per position. This matches what it saw in training and scores better than no mask.
+7. **GRPO fine-tuning.** On-policy RL on win/loss: 8 sampled games per word for 256 words per step, group-normalized advantages, a KL penalty (weight 0.2) to the starting model, temperature 0.1, learning rate 3e-6, 2,000 steps, with the same fixed input mask.
 
 ### Training examples and masks
 
@@ -50,12 +52,15 @@ Training and evaluation run on Modal. You need a Modal account and a Modal secre
 uvx --with python-dotenv modal run --detach modal_train.py --name tq_deep24 --dataset trexquant --backbone nanochat \
   --n-layer 24 --dropout 0.25 --steps 28000 --eval-every 7000 --seed 1
 
+# GRPO fine-tuning from it (~25 min)
+uvx --with python-dotenv modal run --detach modal_train.py --name tq_deep24_grpo --dataset trexquant --backbone nanochat \
+  --grpo --init-from /runs/tq_deep24/best.pt --grpo-temp 0.1 --grpo-beta 0.2 --grpo-words 256 --grpo-states 4096 \
+  --grpo-cudagraph-compile --max-lr 3e-6 --warmup 20 --steps 2000 --eval-every 250 --seed 121
+
 # score a checkpoint; test is scored only when named in --eval-splits (e.g. val,oos,dev,test)
 uvx --with python-dotenv modal run modal_train.py --name tq_deep24_eval --dataset trexquant --backbone nanochat \
-  --evaluate /runs/tq_deep24/best.pt --eval-rules mean
+  --evaluate /runs/tq_deep24_grpo/best.pt --eval-rules mean
 ```
-
-GRPO fine-tuning (`--grpo`, starting from `--init-from`) is still available; it helped the 8-layer models but is not part of the best model.
 
 Every run logs train/validation metrics, win rates, tokens/s and MFU to Weights & Biases.
 
@@ -76,7 +81,7 @@ If you use this work, please cite it:
   author  = {Weill, Charles},
   title   = {Hangman Solver},
   year    = {2026},
-  version = {3.0.0},
+  version = {3.1.0},
   url     = {https://github.com/cweill/hangman-solver},
   license = {MIT}
 }

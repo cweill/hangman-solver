@@ -94,10 +94,13 @@ def train(
     grpo_bench: int = 0,  # benchmark only: eager vs CUDA-graph rollouts, then this
     # many GRPO steps each way (no evals, no W&B); see grpo_benchmark()
     dataset: str = "nltk",  # nltk (original split) or trexquant (see data_trexquant/)
-    ensemble: str = "",  # eval only: ';'-separated groups of ','-separated checkpoints
-    eval_rules: str = "mean,pos,set",  # letter-choice rules scored by --ensemble
-    ensemble_combs: str = "prob",  # how --ensemble combines members: prob, logprob,
-    # calprob, callogprob ("cal": each member temperature-fitted on validation first)
+    evaluate: str = "",  # eval only: score this checkpoint (path on the runs volume)
+    eval_rules: str = "mean,pos,set",  # letter-choice rules scored by --evaluate
+    eval_splits: str = "val,oos,dev",  # splits scored at the end of a run and by
+    # --evaluate. Test (and legacy) only when named, so a run never looks at test
+    # by default; dev = 20k more held-out words, for choosing between runs
+    in_drop: str = "fixed",  # nanochat input dropout when not training: "fixed" = one
+    # constant 10% mask per position (helps), "" = none (checkpoints made before it)
     backbone: str = "gpt",  # "gpt" (the original) or "nanochat"
     # nanochat-only (supervised training); defaults are nanochat's, LRs before scaling
     lr_scale: float = -1.0,  # batch LR factor; -1 = nanochat rule sqrt(tokens/2^19)
@@ -136,7 +139,7 @@ def train(
     vocab = [".", "_", "-"] + list("abcdefghijklmnopqrstuvwxyz")  # 29 tokens
     stoi = {c: i for i, c in enumerate(vocab)}
     NL = 27  # guessable chars: '-', a..z  -> letter index = char_id - 2
-    legacy_words = []
+    legacy_words, dev_words = [], []
     if dataset == "trexquant":
         # train/val: the Trexquant challenge list; test/oos: NLTK English words not
         # in it (see data_trexquant/README.md)
@@ -145,6 +148,7 @@ def train(
         train_words, val_words = rd("words_250000_train"), rd("val")
         oos_words, test_words = rd("oos"), rd("test")
         legacy_words = rd("legacy_test")  # original test words not in Trexquant
+        dev_words = rd("dev")  # 20k more held-out words, for choosing between runs
     else:  # NLTK split, same as the notebook
         words = open("/data/training_dictionary.txt").read().splitlines()
         random.seed(42)
@@ -157,8 +161,14 @@ def train(
             for w in open("/data/test_dictionary.txt").read().splitlines()
             if 0 < len(w) <= T and set(w) <= set(vocab[2:])
         ]
-    # extra test splits scored at the end of a run (only for --dataset trexquant)
-    extra_splits = [("legacy", legacy_words)] if legacy_words else []
+    # extra held-out splits (only for --dataset trexquant)
+    extra_splits = [
+        (n, ws) for n, ws in (("legacy", legacy_words), ("dev", dev_words)) if ws
+    ]
+    splits_by_name = dict(
+        val=val_words, oos=oos_words, test=test_words, **dict(extra_splits)
+    )
+    score_names = [n for n in eval_splits.split(",") if splits_by_name.get(n)]
 
     def encode(ws):
         x = torch.zeros(len(ws), T, dtype=torch.long)
@@ -458,6 +468,11 @@ def train(
             freqs = torch.outer(torch.arange(T, dtype=torch.float32), rope_base**-ch)
             s.register_buffer("cos", freqs.cos(), persistent=False)  # (T, D/2)
             s.register_buffer("sin", freqs.sin(), persistent=False)
+            # fixed input-dropout mask used when not training (own generator, so the
+            # global RNG and weight init are untouched; not saved in checkpoints)
+            mg = torch.Generator().manual_seed(0)
+            mask = (torch.rand(T, n_embd, generator=mg) >= 0.1).float() / 0.9
+            s.register_buffer("in_mask", mask, persistent=False)
             s.init_weights()
 
         @torch.no_grad()
@@ -490,7 +505,11 @@ def train(
             valid = SEG >= 0
             seg = SEG.clamp(min=0)
             h = s.wte(X) + s.wrong_proj(wrong)[seg] * valid[..., None]
-            h = s.drop(rmsnorm(h))
+            h = rmsnorm(h)
+            if s.training and s.drop.p > 0:
+                h = s.drop(h)
+            elif in_drop == "fixed":
+                h = h * s.in_mask[POS]
             # rotary positions restart at 0 for each word (POS), so packing is exact
             cos_sin = (s.cos[POS][:, :, None, :], s.sin[POS][:, :, None, :])
             # attend only within the same word; padding slots attend to themselves
@@ -657,13 +676,16 @@ def train(
             net.load_state_dict(sd)
         return net
 
-    if init_from:
+    if init_from or evaluate:
         runs.reload()
-        sd = torch.load(init_from, map_location=dev)
+        q = evaluate or init_from
+        sd = torch.load(q, map_location=dev)
         ck = "gpt" if "wpe.weight" in sd else "nanochat"
-        assert ck == backbone, f"{init_from} is a {ck} checkpoint; pass --backbone {ck}"
+        assert ck == backbone, f"{q} is a {ck} checkpoint; pass --backbone {ck}"
+        if ck == "nanochat":  # depth and width come from the checkpoint
+            n_layer, n_embd = len(sd["resid_lambdas"]), sd["wte.weight"].shape[1]
         model = build_net(sd)
-        print("initialized from", init_from, flush=True)
+        print("loaded", q, flush=True)
     else:
         model = build_net()
     n_params = sum(p.numel() for p in model.parameters())
@@ -1147,96 +1169,29 @@ def train(
 
     def full_eval(prefix):
         out = {}
-        splits = [("oos", oos_words, 8), ("test", test_words, 4)]
-        splits += [(n, ws, 4) for n, ws in extra_splits]
-        for split, ws, reps in splits:
+        reps_by_name = dict(oos=8, dev=1)  # sampled games per word
+        splits = [(n, splits_by_name[n], reps_by_name.get(n, 4)) for n in score_names]
+        for split, ws, reps in [z for z in splits if z[0] != "val"]:
             for k, v in winrate(ws).items():
                 out[f"{prefix}{split}/win_{k}"] = v
             out[f"{prefix}{split}/win_sample"] = sampled_winrate(ws, grpo_temp, reps)
         model.eval()
         return out
 
-    class Ensemble(nn.Module):
-        """Combines members' letter distributions, each optionally divided by a
-        temperature first. comb="prob" averages probabilities; comb="logprob"
-        averages log-probabilities (a renormalized geometric mean). Returns
-        log-probs, so the softmax in winrate recovers the combination. Set-head
-        logits are averaged."""
-
-        def __init__(s, members, temps=None, comb="prob"):
-            super().__init__()
-            s.members = nn.ModuleList(members)
-            s.temps = temps or [1.0] * len(members)
-            s.comb = comb
-
-        def forward(s, X, POS, SEG, wrong):
-            outs = [m(X, POS, SEG, wrong) for m in s.members]
-            lp = torch.stack(
-                [(o[0].float() / t).log_softmax(-1) for o, t in zip(outs, s.temps)]
-            )
-            if s.comb == "logprob":
-                out = lp.mean(0)
-            else:
-                out = lp.exp().mean(0).clamp(min=1e-12).log()
-            sl = torch.stack([o[1].float() for o in outs]).mean(0)
-            return out, sl
-
-    @torch.no_grad()
-    def fit_temp(m):
-        """Temperature minimizing the member's letter cross-entropy on hidden slots
-        of the fixed validation batch (simulated game states of validation words)."""
-        X, POS, SEG, wrong, Wt = val_batch[:5]
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            logits, _ = m(X, POS, SEG, wrong)
-        hid = X == 1
-        lg, y = logits[hid].float(), Wt[hid]
-        grid = torch.linspace(0.3, 3.0, 55).tolist()
-        ces = [F.cross_entropy(lg / t, y).item() for t in grid]
-        i = min(range(len(grid)), key=ces.__getitem__)
-        return grid[i], ces[i], F.cross_entropy(lg, y).item()
-
-    def ensemble_eval():
-        nonlocal model
-        runs.reload()
-        cache, out = {}, {}
-        for gi, group in enumerate(ensemble.split(";")):
-            paths = [q.strip() for q in group.split(",") if q.strip()]
-            for q in paths:
-                if q not in cache:
-                    m = build_net(torch.load(q, map_location=dev)).eval()
-                    cache[q] = m
-            tag = "+".join(q.split("/")[2] for q in paths)
-            rules = tuple(eval_rules.split(","))
-            temps = None
-            for comb in ensemble_combs.split(","):
-                base = comb.removeprefix("cal")
-                if comb.startswith("cal") and temps is None:
-                    fits = [fit_temp(cache[q]) for q in paths]
-                    temps = [f[0] for f in fits]
-                    print(f"TEMPS {tag} | (T, ce at T, ce at 1): {fits}", flush=True)
-                ts = temps if comb.startswith("cal") else None
-                model = Ensemble([cache[q] for q in paths], ts, base).eval()
-                res = {
-                    **{f"val/win_{k}": v for k, v in winrate(val_words, rules).items()},
-                    **{f"oos/win_{k}": v for k, v in winrate(oos_words, rules).items()},
-                    **{
-                        f"{n}/win_{k}": v
-                        for n, ws in extra_splits
-                        for k, v in winrate(ws, rules).items()
-                    },
-                    **{
-                        f"test/win_{k}": v
-                        for k, v in winrate(test_words, rules).items()
-                    },
-                }
-                print(f"ENSEMBLE {tag} [{comb}] | {res}", flush=True)
-                for k, v in res.items():
-                    run.summary[f"g{gi}/{comb}/{k}"] = v
-                run.summary[f"g{gi}/members"] = tag
-                out[f"{tag} [{comb}]"] = res
+    def eval_only():
+        """Score the --evaluate checkpoint on --eval-splits with --eval-rules."""
+        rules = tuple(eval_rules.split(","))
+        res = {
+            f"{n}/win_{k}": v
+            for n in score_names
+            for k, v in winrate(splits_by_name[n], rules).items()
+        }
+        print(f"EVAL {evaluate} | {res}", flush=True)
+        for k, v in res.items():
+            run.summary[k] = v
         url = run.url
         run.finish()
-        return {"url": url, **out}
+        return {"url": url, **res}
 
     def grpo_loop(bench_steps=0, use_graph=None):
         """bench_steps > 0 (benchmark only): run that many steps with no evals,
@@ -1569,8 +1524,8 @@ def train(
         assert grpo, "--grpo-bench needs --grpo"
         return grpo_benchmark()
     os.makedirs(f"/runs/{name}", exist_ok=True)
-    if ensemble:
-        return ensemble_eval()
+    if evaluate:
+        return eval_only()
     if grpo:
         return grpo_loop()
     best, best_step = -1.0, -1
@@ -1703,10 +1658,12 @@ def train(
     model.load_state_dict(torch.load(f"/runs/{name}/best.pt"))
     final = {
         "best_step": best_step,
-        **{f"oos/win_{k}": v for k, v in winrate(oos_words).items()},
-        **{f"test/win_{k}": v for k, v in winrate(test_words).items()},
-        **{f"{n}/win_{k}": v for n, ws in extra_splits for k, v in winrate(ws).items()},
-        "n_test": len(test_words),
+        **{
+            f"{n}/win_{k}": v
+            for n in score_names
+            if n != "val"
+            for k, v in winrate(splits_by_name[n]).items()
+        },
     }
     for k, v in final.items():
         run.summary[k] = v
@@ -1741,15 +1698,21 @@ def main(
     seed: int = 0,
     lr_scale: float = -1.0,
     wd_horizon: int = 0,
-    ensemble: str = "",
+    n_layer: int = 8,
+    dropout: float = 0.1,
+    in_drop: str = "fixed",
+    evaluate: str = "",
     eval_rules: str = "mean,pos,set",
-    ensemble_combs: str = "prob",
+    eval_splits: str = "val,oos,dev",
     dataset: str = "nltk",
 ):
     r = train.remote(
-        ensemble=ensemble,
+        n_layer=n_layer,
+        dropout=dropout,
+        in_drop=in_drop,
+        evaluate=evaluate,
         eval_rules=eval_rules,
-        ensemble_combs=ensemble_combs,
+        eval_splits=eval_splits,
         dataset=dataset,
         grpo=grpo,
         grpo_beta=grpo_beta,

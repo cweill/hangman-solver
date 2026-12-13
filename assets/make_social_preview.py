@@ -24,7 +24,7 @@ ax.text(
 ax.text(
     80,
     478,
-    "An ensemble of 5 transformers that plays Hangman",
+    "A transformer that plays Hangman",
     color=MUTED,
     fontsize=22,
     va="center",
@@ -91,7 +91,7 @@ label_value(y0 - 80, "next guess:", "s", ACC, 22)
 ax.text(
     80,
     90,
-    "nanochat transformer  ·  GRPO fine-tuning  ·  model averaging  ·  trained on Modal H100s",
+    "76M-parameter nanochat transformer  ·  simulated game states  ·  trained on a Modal H100",
     color=MUTED,
     fontsize=16,
     va="center",

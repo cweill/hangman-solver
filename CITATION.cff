@@ -2,9 +2,9 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: "Hangman Solver"
 abstract: >-
-  A Hangman solver: an ensemble of 5 transformers trained on simulated game states, with a
-  bidirectional nanochat backbone, GRPO fine-tuning and model averaging. Wins
-  80.3% of games on 10,000 English words (from NLTK's word list) that are not in
+  A Hangman solver: a 76M-parameter transformer trained on
+  simulated game states. Wins
+  80.0% of games on 10,000 English words (from NLTK's word list) that are not in
   its training data, the official Trexquant Hangman word list (227,300 words),
   with 6 wrong guesses allowed.
 authors:
@@ -12,12 +12,10 @@ authors:
     given-names: Charles
 repository-code: "https://github.com/cweill/hangman-solver"
 license: MIT
-version: 2.0.0
-date-released: "2026-12-11"
+version: 3.0.0
+date-released: "2026-12-12"
 keywords:
   - hangman
   - hangman-solver
   - transformer
-  - reinforcement-learning
-  - grpo
   - nanochat

@@ -1,4 +1,4 @@
-"""Draw assets/pipeline.svg: how the models are built, in the style of how-it-works.svg.
+"""Draw assets/pipeline.svg: how the model is built, in the style of how-it-works.svg.
 
 Usage: python assets/make_pipeline.py assets/pipeline.svg
 """
@@ -8,9 +8,8 @@ import sys
 STEPS = [
     ("Trexquant words", "227,300 words"),
     ("Simulated games", "on the GPU"),
-    ("Training", "nanochat transformer,\n24k steps × 5 seeds"),
-    ("GRPO", "self-play on win/loss,\n2,000 steps"),
-    ("Averaging", "rescale each model,\naverage log-probs"),
+    ("Training", "76M-param nanochat,\n28k steps"),
+    ("Checkpoint", "best on validation\nwords"),
 ]
 
 W, H = 800, 168
@@ -22,7 +21,7 @@ add(
     f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" '
     f'viewBox="0 0 {W} {H}" role="img" aria-labelledby="t d">'
 )
-add("<title id='t'>How the models are built</title>")
+add("<title id='t'>How the model is built</title>")
 add(
     "<desc id='d'>"
     + "; then ".join(f"{a}: {b.replace(chr(10), ' ')}" for a, b in STEPS)
@@ -49,7 +48,7 @@ def text(x, y, s, cls="t1", size=14, weight=400):
     )
 
 
-text(W / 2, 32, "How the models are built", size=16, weight=600)
+text(W / 2, 32, "How the model is built", size=16, weight=600)
 n = len(STEPS)
 bw, gap, by, bh = 136, 24, 56, 84
 x0 = (W - (n * bw + (n - 1) * gap)) / 2

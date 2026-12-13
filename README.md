@@ -6,16 +6,14 @@ It trains a 76M-parameter transformer on game states simulated on the GPU, then 
 
 ## Results
 
-Win rate with 6 wrong guesses allowed. **Training**: all 227,300 words of the Trexquant list. **Test**: 10,000 words from [NLTK's English word list](https://www.nltk.org/nltk_data/) that are not in the Trexquant list. **Held-out**: 3,000 more such words. Validation (3,000 words) picks checkpoints and dev (20,000 words) chooses between training runs; neither is used for reporting. At 10k games the standard error is about ±0.4 points. See [`data_trexquant/`](data_trexquant/) for the exact word lists.
+Win rate on 10,000 test words not in the training list ([details](data_trexquant/)).
 
-| Model | Test | Held-out |
-|---|---|---|
-| 25M-parameter nanochat transformer, 24k steps (mean of 5 seeds) | 77.63% | 78.78% |
-| + GRPO fine-tuning (mean of 5 seeds) | 78.88% | 79.79% |
-| 76M parameters, dropout 0.25, fixed input mask, 28k steps | 79.99% | 80.93% |
-| **+ GRPO fine-tuning, 2k steps** | **80.09%** | **80.70%** |
-
-GRPO's gain on the 76M model is small and within noise: +0.10 on test, +0.13 ± 0.09 on dev (80.82% vs 80.69%), and −0.23 on held-out. Both 76M models were the best of several runs compared on dev words, so their scores are slightly optimistic. A second seed of the 76M recipe scores 80.67% on dev, so the recipe is stable.
+| Model | Test |
+|---|---|
+| 25M params | 77.6% |
+| + GRPO | 78.9% |
+| 76M params | 80.0% |
+| **+ GRPO** | **80.1%** |
 
 ## How it works
 

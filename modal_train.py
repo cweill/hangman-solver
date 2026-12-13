@@ -1,6 +1,7 @@
 """Train the hangman transformer on Modal (H100), logging to W&B.
 
-Changes vs. the notebook model (70.40% oos / 70.09% test_dictionary):
+Trains on the official Trexquant word list and scores on NLTK English words that are
+not in it (see data_trexquant/README.md).
   1. Wrong guesses are a model input (27-dim multi-hot projected into every position).
   2. Training states are simulated games, generated on the GPU each step: words are
      sampled uniformly (not 2^n_unique masks per word), letters are guessed in a noisy
@@ -9,7 +10,7 @@ Changes vs. the notebook model (70.40% oos / 70.09% test_dictionary):
      head predicting "which unguessed letters are in the word" (BCE).
   Plus dropout, and checkpoint selection by validation win rate.
   Training packs several words per row (attention blocked between words) to avoid
-  computing on padding; --pack False gives one word per row padded to 25.
+  computing on padding; --pack False gives one word per row padded to 29.
 
 --backbone nanochat swaps in Karpathy's nanochat transformer, made bidirectional:
 rotary positions (restarting per word), QK-norm, ReLU^2, no biases, parameter-free
@@ -36,8 +37,6 @@ if modal.is_local():  # the secret is chosen when the app is defined locally
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install("torch==2.7.1", "wandb", "numpy<2", "numba")
-    .add_local_file(REPO + "training_dictionary.txt", "/data/training_dictionary.txt")
-    .add_local_file(REPO + "test_dictionary.txt", "/data/test_dictionary.txt")
     .add_local_dir(REPO + "data_trexquant", "/data/trexquant")
 )
 # MODAL_APP_NAME lets benchmarks run under another app name than the deployed one
@@ -95,11 +94,10 @@ def train(
     # ~2x faster GRPO steps after ~90 s of compiling and capture up front
     grpo_bench: int = 0,  # benchmark only: eager vs CUDA-graph rollouts, then this
     # many GRPO steps each way (no evals, no W&B); see grpo_benchmark()
-    dataset: str = "nltk",  # nltk (original split) or trexquant (see data_trexquant/)
     evaluate: str = "",  # eval only: score this checkpoint (path on the runs volume)
     eval_rules: str = "mean,pos,set",  # letter-choice rules scored by --evaluate
     eval_splits: str = "val,oos,dev",  # splits scored at the end of a run and by
-    # --evaluate. Test (and legacy) only when named, so a run never looks at test
+    # --evaluate. Test only when named, so a run never looks at test
     # by default; dev = 20k more held-out words, for choosing between runs
     in_drop: str = "fixed",  # nanochat input dropout when not training: "fixed" = one
     # constant 10% mask per position (helps), "" = none (checkpoints made before it)
@@ -126,7 +124,7 @@ def train(
         # states are drawn in proportion to game length, which favours longer words
         # than the uniform mean the grid is sized for: give the grid more spare rows
         pack_slack = max(pack_slack, 0.12)
-    import math, os, random, time
+    import math, os, time
     import numba
     import numpy as np
     import torch, torch.nn as nn, torch.nn.functional as F
@@ -135,43 +133,21 @@ def train(
     torch.manual_seed(seed)
     torch.set_float32_matmul_precision("high")
     dev = "cuda"
-    # max word length: 25 as in the notebook; 29 for Trexquant, whose longest words
-    # (e.g. "trinitrophenylmethylnitramine") have 29 letters
-    T = 29 if dataset == "trexquant" else 25
+    # max word length: the longest Trexquant words (e.g.
+    # "trinitrophenylmethylnitramine") have 29 letters
+    T = 29
 
     # ---------------- data ----------------
     vocab = [".", "_", "-"] + list("abcdefghijklmnopqrstuvwxyz")  # 29 tokens
     stoi = {c: i for i, c in enumerate(vocab)}
     NL = 27  # guessable chars: '-', a..z  -> letter index = char_id - 2
-    legacy_words, dev_words = [], []
-    if dataset == "trexquant":
-        # train/val: the Trexquant challenge list; test/oos: NLTK English words not
-        # in it (see data_trexquant/README.md)
-        rd = lambda n: open(f"/data/trexquant/{n}.txt").read().split()
-        # training words: the official Trexquant list, unchanged
-        train_words, val_words = rd("words_250000_train"), rd("val")
-        oos_words, test_words = rd("oos"), rd("test")
-        legacy_words = rd("legacy_test")  # original test words not in Trexquant
-        dev_words = rd("dev")  # 20k more held-out words, for choosing between runs
-    else:  # NLTK split, same as the notebook
-        words = open("/data/training_dictionary.txt").read().splitlines()
-        random.seed(42)
-        random.shuffle(words)
-        train_words = words[:-6000]
-        oos_words = words[-6000:-3000]  # notebook's "out of sample" split
-        val_words = words[-3000:]  # checkpoint selection
-        test_words = [
-            w
-            for w in open("/data/test_dictionary.txt").read().splitlines()
-            if 0 < len(w) <= T and set(w) <= set(vocab[2:])
-        ]
-    # extra held-out splits (only for --dataset trexquant)
-    extra_splits = [
-        (n, ws) for n, ws in (("legacy", legacy_words), ("dev", dev_words)) if ws
-    ]
-    splits_by_name = dict(
-        val=val_words, oos=oos_words, test=test_words, **dict(extra_splits)
-    )
+    # training: the official Trexquant list, unchanged; val/oos/test/dev: NLTK English
+    # words not in it (see data_trexquant/README.md)
+    rd = lambda n: open(f"/data/trexquant/{n}.txt").read().split()
+    train_words, val_words = rd("words_250000_train"), rd("val")
+    oos_words, test_words = rd("oos"), rd("test")
+    dev_words = rd("dev")  # 20k more held-out words, for choosing between runs
+    splits_by_name = dict(val=val_words, oos=oos_words, test=test_words, dev=dev_words)
     score_names = [n for n in eval_splits.split(",") if splits_by_name.get(n)]
 
     def encode(ws):
@@ -1721,7 +1697,6 @@ def main(
     evaluate: str = "",
     eval_rules: str = "mean,pos,set",
     eval_splits: str = "val,oos,dev",
-    dataset: str = "nltk",
 ):
     r = train.remote(
         n_layer=n_layer,
@@ -1730,7 +1705,6 @@ def main(
         evaluate=evaluate,
         eval_rules=eval_rules,
         eval_splits=eval_splits,
-        dataset=dataset,
         grpo=grpo,
         grpo_beta=grpo_beta,
         grpo_temp=grpo_temp,

@@ -26,14 +26,14 @@ rng.shuffle(train)
 rng.shuffle(pool)
 test, oos = pool[:10000], pool[10000:13000]
 legacy = [w for w in nl_test if w not in tqs and az(w)]
-# val also comes from the pool, kept apart from test, oos and legacy
+# val also comes from the pool, kept apart from test, oos and the original
+# test_dictionary.txt words (the NLTK-era test set)
 held = set(test) | set(oos) | set(legacy)
 val = [w for w in pool[13000:] if w not in held][:3000]
 for name, ws in [
     ("val", val),
     ("test", test),
     ("oos", oos),
-    ("legacy_test", legacy),
 ]:
     open(f"data_trexquant/{name}.txt", "w").write("\n".join(ws) + "\n")
     print(name, len(ws))

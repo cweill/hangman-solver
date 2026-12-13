@@ -47,16 +47,16 @@ Training and evaluation run on Modal. You need a Modal account and a Modal secre
 
 ```bash
 # the 76M-parameter model (~50 min on one H100)
-uvx --with python-dotenv modal run --detach modal_train.py --name tq_deep24 --dataset trexquant --backbone nanochat \
+uvx --with python-dotenv modal run --detach modal_train.py --name tq_deep24 --backbone nanochat \
   --n-layer 24 --dropout 0.25 --steps 28000 --eval-every 7000 --seed 1
 
 # GRPO fine-tuning from it (~25 min)
-uvx --with python-dotenv modal run --detach modal_train.py --name tq_deep24_grpo --dataset trexquant --backbone nanochat \
+uvx --with python-dotenv modal run --detach modal_train.py --name tq_deep24_grpo --backbone nanochat \
   --grpo --init-from /runs/tq_deep24/best.pt --grpo-temp 0.1 --grpo-beta 0.2 --grpo-words 256 --grpo-states 4096 \
   --grpo-cudagraph-compile --max-lr 3e-6 --warmup 20 --steps 2000 --eval-every 250 --seed 121
 
 # score a checkpoint; test is scored only when named in --eval-splits (e.g. val,oos,dev,test)
-uvx --with python-dotenv modal run modal_train.py --name tq_deep24_eval --dataset trexquant --backbone nanochat \
+uvx --with python-dotenv modal run modal_train.py --name tq_deep24_eval --backbone nanochat \
   --evaluate /runs/tq_deep24_grpo/best.pt --eval-rules mean
 ```
 
@@ -67,7 +67,7 @@ Every run logs train/validation metrics, win rates, tokens/s and MFU to Weights 
 - `modal_train.py`: training, GRPO fine-tuning, and evaluation on Modal
 - `data_trexquant/words_250000_train.txt`: the official Trexquant word list, used for training
 - `data_trexquant/{val,oos,test,dev}.txt`: validation, held-out, test and dev words; `make_split.py` and `make_dev.py` build them
-- `hangman.py`: game implementation and baseline solver
+- `training_dictionary.txt`, `test_dictionary.txt`: NLTK's English words, the pool those scripts draw from
 - `assets/`: the README images and the scripts that draw them
 
 ## Citation
